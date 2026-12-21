@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    name: build-and-test (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [ gcc, clang ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang
+
+      - name: Build elflinker (${{ matrix.cc }})
+        run: make clean && make CC=${{ matrix.cc }}
+
+      - name: Run ASan/UBSan linker test (${{ matrix.cc }})
+        run: make test CC=${{ matrix.cc }}
+
+      - name: Run linked executable test (${{ matrix.cc }})
+        run: make run CC=${{ matrix.cc }}
