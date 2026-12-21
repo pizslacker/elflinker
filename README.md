@@ -56,6 +56,8 @@ The resulting executable runs directly on x86_64 Linux or through elfload:
 5. **Emit executable**: Writes the Elf64_Ehdr, single Elf64_Phdr, zero-padded header region, and patched section bytes with mode 0755.
 
 
-# License
+## License
 
-MIT
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+Copyright (C) k!M/pizslacker 2026
