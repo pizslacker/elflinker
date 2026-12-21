@@ -8,12 +8,17 @@ It merges two relocatable object files (`ET_REL`), resolves global symbols, appl
 
 ```text
 elflinker/
+├── .github/
+│   └── workflows/
+│       └── main.yml       # GitHub Actions CI (GCC + Clang matrix, make test, make run)
 ├── src/
-│   └── elflinker.c    # ET_REL parser, symbol resolver, relocator, and ET_EXEC emitter
+│   └── elflinker.c        # ET_REL parser, symbol resolver, relocator, and ET_EXEC emitter
 ├── tests/
-│   ├── a.S            # Entry point (_start) calling across object boundaries
-│   └── b.S            # Target routine using RIP-relative addressing
-└── Makefile           # C99 build, debug (ASan/UBSan), run, and install targets
+│   ├── a.S                # Entry point (_start) calling across object boundaries
+│   └── b.S                # Target routine using RIP-relative addressing
+├── elflinker.1            # groff manual page
+├── Makefile               # C99 build, debug, test (ASan/UBSan), run, install, uninstall
+└── README.md              # Project overview and usage
 ```
 
 ## Build, Test & Run
