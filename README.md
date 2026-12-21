@@ -1,1 +1,59 @@
 # elflinker
+
+A minimal, zero-dependency C99 static ELF64 linker for x86_64 Linux. It merges two relocatable object files (`ET_REL`), resolves global symbols, applies `R_X86_64_PC32` and `R_X86_64_PLT32` relocations, and emits a runnable `ET_EXEC` binary.
+
+## Project Structure
+
+```text
+elflinker/
+├── src/
+│   └── elflinker.c    # ET_REL parser, symbol resolver, relocator, and ET_EXEC emitter
+├── tests/
+│   ├── a.S            # Entry point (_start) calling across object boundaries
+│   └── b.S            # Target routine using RIP-relative addressing
+└── Makefile           # C99 build, debug (ASan/UBSan), run, and install targets
+```
+
+## Build, Test & Run
+
+Requires gcc (or clang), binutils (as), and make on x86_64 Linux.
+```bash
+# Release build
+make
+
+# Debug build with ASan + UBSan
+make debug
+
+# Assemble tests/a.S and tests/b.S, link them into tests/linked_hello, and execute it
+make run
+
+# Install binary to /usr/local/bin (override with PREFIX or DESTDIR)
+sudo make install
+
+# Remove build artifacts
+make clean
+```
+
+### Usage
+```
+./elflinker <obj1.o> <obj2.o> <out_exec>
+```
+
+The resulting executable runs directly on x86_64 Linux or through elfload:
+```bash
+./tests/linked_hello
+../elfload/elfload ./tests/linked_hello
+```
+
+### How It Works
+
+1. **Parse inputs**: Reads both ET_REL object files and locates .text, .data, .rela.text, SHT_SYMTAB, and SHT_STRTAB sections.
+2. **Assign addresses**: Places merged .text and .data sections at 16-byte aligned offsets inside a single PT_LOAD segment starting at 0x400000 (with code at 0x401000).
+3. **Resolve symbols**: Collects all defined STB_GLOBAL symbols, rejects duplicates, and locates _start for e_entry.
+4. **Apply relocations**: Evaluates (S + A) - P for R_X86_64_PC32 and R_X86_64_PLT32 entries in .rela.text, checking for signed 32-bit overflow.
+5. **Emit executable**: Writes the Elf64_Ehdr, single Elf64_Phdr, zero-padded header region, and patched section bytes with mode 0755.
+
+
+# License
+
+MIT
