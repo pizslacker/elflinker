@@ -42,12 +42,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
   
-      - name: Install Debian packaging and lint tools
+      - name: Install lint tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             lintian man-db groff-base
   
-      - name: Lint hexED manpage
+      - name: Lint elflinker manpage
         run: |
-          man --warnings -E UTF-8 -l elfload.1 > /dev/null
+          man --warnings -E UTF-8 -l elflinker.1 > /dev/null
