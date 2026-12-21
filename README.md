@@ -2,7 +2,7 @@
 
 A minimal, zero-dependency C99 static ELF64 linker for x86_64 Linux.
 
-It merges two relocatable object files (`ET_REL`), resolves global symbols, applies `R_X86_64_PC32` and `R_X86_64_PLT32` relocations, and emits a runnable `ET_EXEC` binary.
+It merges two relocatable object files (`ET_REL`,`*.o`), resolves global symbols, applies `R_X86_64_PC32` and `R_X86_64_PLT32` relocations, and emits a runnable `ET_EXEC` binary.
 
 ## Project Structure
 
