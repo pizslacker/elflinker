@@ -7,6 +7,7 @@ TARGET  := elflinker
 
 PREFIX  ?= /usr/local
 BINDIR  := $(DESTDIR)$(PREFIX)/bin
+MANDIR  := $(DESTDIR)$(PREFIX)/share/man/man1
 
 SAN_FLAGS := -std=c99 -g3 -Wall -Wextra -Wpedantic -Wshadow -Isrc \
              -D_POSIX_C_SOURCE=200809L \
@@ -47,12 +48,13 @@ test: src/elflinker.c tests/a.o tests/b.o
 	./tests/linked_hello_san
 	rm -f elflinker_san tests/linked_hello_san
 
-install: $(TARGET)
-	install -d $(BINDIR)
+install: $(TARGET) elflinker.1
+	install -d $(BINDIR) $(MANDIR)
 	install -m 755 $(TARGET) $(BINDIR)/$(TARGET)
+	install -m 644 elflinker.1 $(MANDIR)/elflinker.1
 
 uninstall:
-	rm -f $(BINDIR)/$(TARGET)
+	rm -f $(BINDIR)/$(TARGET) $(MANDIR)/elflinker.1
 
 clean:
 	rm -f $(OBJS) $(TARGET) elflinker_san tests/a.o tests/b.o \

@@ -1,0 +1,131 @@
+.TH ELFLINKER 1 "December 2026" "elflinker 1.0" "User Commands"
+.SH NAME
+elflinker \- minimal zero-dependency static ELF64 linker for x86_64 Linux
+.SH SYNOPSIS
+.B elflinker
+.I obj1.o
+.I obj2.o
+.I out_exec
+.SH DESCRIPTION
+.B elflinker
+is a minimal, zero-dependency C99 static ELF64 linker for x86_64 Linux.
+It reads two relocatable object files
+.RB ( ET_REL ),
+merges their
+.B .text
+and
+.B .data
+sections at 16-byte aligned offsets inside a single
+.B PT_LOAD
+segment, resolves global symbols, applies PC-relative relocations, and emits a
+runnable
+.B ET_EXEC
+binary with executable permissions
+.RB ( 0755 ).
+.PP
+The emitted executable starts at virtual address
+.B 0x400000
+(with merged code starting at
+.BR 0x401000 )
+and can be executed directly by the Linux kernel or loaded through
+.BR elfload (1).
+.SH ARGUMENTS
+.TP
+.I obj1.o
+Path to the first little-endian x86_64 ELF64 relocatable object file
+.RB ( ET_REL ).
+.TP
+.I obj2.o
+Path to the second little-endian x86_64 ELF64 relocatable object file
+.RB ( ET_REL ).
+.TP
+.I out_exec
+Output path for the linked
+.B ET_EXEC
+binary.
+.SH LINKING PIPELINE
+.B elflinker
+links the input objects in five steps:
+.IP \(bu 2
+Parses both
+.B ET_REL
+files and locates
+.BR .text ,
+.BR .data ,
+.BR .rela.text ,
+.BR SHT_SYMTAB ,
+and
+.B SHT_STRTAB
+sections.
+.IP \(bu 2
+Assigns virtual addresses inside a single
+.B PT_LOAD
+segment
+.RB ( PF_R " | " PF_W " | " PF_X )
+mapped at
+.BR 0x400000 ,
+aligning each merged section to 16 bytes.
+.IP \(bu 2
+Collects all defined
+.B STB_GLOBAL
+symbols, rejects duplicate definitions, and resolves
+.B _start
+as the ELF entry point
+.RI ( e_entry ).
+.IP \(bu 2
+Applies
+.B R_X86_64_PC32
+and
+.B R_X86_64_PLT32
+relocations in
+.B .rela.text
+using
+.I (S + A) \- P
+with signed 32-bit overflow checking.
+.IP \(bu 2
+Writes the
+.BR Elf64_Ehdr ,
+single
+.BR Elf64_Phdr ,
+zero-padded header region, and patched section bytes to
+.I out_exec
+with mode
+.BR 0755 .
+.SH EXIT STATUS
+Returns
+.B 0
+on success.
+If an input file cannot be read, fails ELF64
+.B ET_REL
+validation, contains duplicate or undefined symbols, or triggers an
+unsupported or overflowing relocation,
+.B elflinker
+prints a diagnostic to standard error and exits with status
+.BR 1 .
+.SH EXAMPLES
+Assemble two objects and link them into a runnable binary:
+.PP
+.RS
+.nf
+as -o tests/a.o tests/a.S
+as -o tests/b.o tests/b.S
+elflinker tests/a.o tests/b.o tests/linked_hello
+\&./tests/linked_hello
+.fi
+.RE
+.PP
+Run the linked output through
+.BR elfload (1):
+.PP
+.RS
+.nf
+elfload ./tests/linked_hello
+.fi
+.RE
+.SH LICENSE
+MIT License.
+.SH SEE ALSO
+.BR elfload (1),
+.BR elf (5),
+.BR ld (1),
+.BR as (1)
