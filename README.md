@@ -4,6 +4,13 @@ A minimal, zero-dependency C99 static ELF64 linker for x86_64 Linux.
 
 It merges two relocatable object files (`ET_REL`,`*.o`), resolves global symbols, applies `R_X86_64_PC32` and `R_X86_64_PLT32` relocations, and emits a runnable `ET_EXEC` binary.
 
+### Usage
+```
+./elflinker <obj1.o> [obj2.o ...] [-o <out_exec>]
+```
+- `-o <out_exec>`: Output path for the linked ET_EXEC binary (defaults to a.out).
+- `-h`, `--help`: Print usage information and exit.
+
 ## Project Structure
 
 ```text
@@ -47,13 +54,6 @@ sudo make install
 # Remove build artifacts
 make clean
 ```
-
-### Usage
-```
-./elflinker <obj1.o> [obj2.o ...] [-o <out_exec>]
-```
-- `-o <out_exec>`: Output path for the linked ET_EXEC binary (defaults to a.out).
-- `-h`, `--help`: Print usage information and exit.
 
 The resulting executable runs directly on x86_64 Linux or through elfload:
 ```bash
