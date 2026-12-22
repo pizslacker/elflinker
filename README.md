@@ -19,12 +19,14 @@ elflinker/
 │   └── workflows/
 │       └── main.yml       # GitHub Actions CI (GCC + Clang matrix, make test, make run)
 ├── src/
-│   └── elflinker.c        # ET_REL parser, symbol resolver, relocator, and ET_EXEC emitter
+│   └── elflinker.c        # ET_REL parser, dynamic symbol table, relocator, ET_EXEC emitter
 ├── tests/
 │   ├── a.S                # Entry point (_start) calling across object boundaries
-│   └── b.S                # Target routine using RIP-relative addressing
+│   ├── b.S                # Target routine using RIP-relative addressing
+│   ├── c.S                # .bss buffer and R_X86_64_64 pointers in .data
+│   └── d.S                # .section .rodata string and routine dereferencing R_X86_64_64
 ├── elflinker.1            # groff manual page
-├── Makefile               # C99 build, debug, test (ASan/UBSan), run, install, uninstall
+├── Makefile               # C99 build, debug, test, test-segments, run, install, uninstall
 └── README.md              # Project overview and usage
 ```
 
