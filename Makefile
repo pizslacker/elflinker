@@ -16,7 +16,7 @@ SAN_FLAGS := -std=c99 -g3 -Wall -Wextra -Wpedantic -Wshadow -Isrc \
 SRCS := src/elflinker.c
 OBJS := $(SRCS:.c=.o)
 
-.PHONY: all debug test run install uninstall clean
+.PHONY: all debug test test-segments run install uninstall clean
 
 all: $(TARGET)
 
@@ -30,6 +30,12 @@ tests/a.o: tests/a.S
 	$(AS) -o $@ $<
 
 tests/b.o: tests/b.S
+	$(AS) -o $@ $<
+
+tests/c.o: tests/c.S
+	$(AS) -o $@ $<
+
+tests/d.o: tests/d.S
 	$(AS) -o $@ $<
 
 tests/linked_hello: $(TARGET) tests/a.o tests/b.o
@@ -48,6 +54,12 @@ test: src/elflinker.c tests/a.o tests/b.o
 	./tests/linked_hello_san
 	rm -f elflinker_san tests/linked_hello_san
 
+test-segments: src/elflinker.c tests/c.o tests/d.o
+	$(CC) $(SAN_FLAGS) -o elflinker_san src/elflinker.c
+	./elflinker_san tests/c.o tests/d.o -o tests/linked_segtest_san
+	./tests/linked_segtest_san
+	rm -f elflinker_san tests/linked_segtest_san
+
 install: $(TARGET) elflinker.1
 	install -d $(BINDIR) $(MANDIR)
 	install -m 755 $(TARGET) $(BINDIR)/$(TARGET)
@@ -57,5 +69,6 @@ uninstall:
 	rm -f $(BINDIR)/$(TARGET) $(MANDIR)/elflinker.1
 
 clean:
-	rm -f $(OBJS) $(TARGET) elflinker_san tests/a.o tests/b.o \
-	      tests/linked_hello tests/linked_hello_san
+	rm -f $(OBJS) $(TARGET) elflinker_san \
+	      tests/a.o tests/b.o tests/c.o tests/d.o \
+	      tests/linked_hello tests/linked_hello_san tests/linked_segtest_san
