@@ -18,8 +18,7 @@
 
 #define BASE_ADDR  0x400000UL
 #define TEXT_OFF   0x1000UL
-#define TEXT_VADDR (BASE_ADDR + TEXT_OFF)
-#define MAX_SYMS   256
+#define MAX_SYMS   1024
 
 static uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1UL) & ~(a - 1UL);
@@ -31,25 +30,26 @@ typedef struct {
 } gsym_t;
 
 typedef struct {
-    uint8_t           *buf;
-    size_t             len;
-    const Elf64_Ehdr  *eh;
-    const Elf64_Shdr  *shdrs;
-    const char        *shstrtab;
+    const char       *path;
+    uint8_t          *buf;
+    size_t            len;
+    const Elf64_Ehdr *eh;
+    const Elf64_Shdr *shdrs;
+    const char       *shstrtab;
 
-    int                text_idx;
-    int                data_idx;
-    int                rela_text_idx;
-    int                symtab_idx;
-    const char        *strtab;
+    int               text_idx;
+    int               data_idx;
+    int               rela_text_idx;
+    int               symtab_idx;
+    const char       *strtab;
 
-    const Elf64_Sym   *syms;
-    size_t             nsyms;
+    const Elf64_Sym  *syms;
+    size_t            nsyms;
 
-    uint64_t           text_va;
-    uint64_t           data_va;
-    uint64_t           text_off;
-    uint64_t           data_off;
+    uint64_t          text_va;
+    uint64_t          data_va;
+    uint64_t          text_off;
+    uint64_t          data_off;
 } obj_t;
 
 static uint8_t *read_file(const char *path, size_t *out_len) {
@@ -92,6 +92,7 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
 
 static int parse_obj(const char *path, obj_t *o) {
     memset(o, 0, sizeof(*o));
+    o->path = path;
     o->text_idx = o->data_idx = o->rela_text_idx = o->symtab_idx = -1;
 
     o->buf = read_file(path, &o->len);
@@ -124,8 +125,8 @@ static int parse_obj(const char *path, obj_t *o) {
             o->rela_text_idx = i;
         } else if (sh->sh_type == SHT_SYMTAB) {
             o->symtab_idx = i;
-            o->syms  = (const Elf64_Sym *)(o->buf + sh->sh_offset);
-            o->nsyms = sh->sh_size / sizeof(Elf64_Sym);
+            o->syms   = (const Elf64_Sym *)(o->buf + sh->sh_offset);
+            o->nsyms  = sh->sh_size / sizeof(Elf64_Sym);
             o->strtab = (const char *)(o->buf + o->shdrs[sh->sh_link].sh_offset);
         }
     }
@@ -197,7 +198,8 @@ static int apply_rela_text(const obj_t *o, uint8_t *out_img,
         if (sym->st_shndx == SHN_UNDEF) {
             const char *name = o->strtab + sym->st_name;
             if (lookup_global(gsyms, n_gsyms, name, &S) != 0) {
-                fprintf(stderr, "elflinker: undefined symbol: %s\n", name);
+                fprintf(stderr, "elflinker: undefined symbol: %s (in %s)\n",
+                        name, o->path);
                 return -1;
             }
         } else {
@@ -210,33 +212,77 @@ static int apply_rela_text(const obj_t *o, uint8_t *out_img,
         if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
             int64_t val = (int64_t)S + A - (int64_t)P;
             if (val < INT32_MIN || val > INT32_MAX) {
-                fprintf(stderr, "elflinker: PC32 relocation overflow\n");
+                fprintf(stderr, "elflinker: PC32 relocation overflow in %s\n",
+                        o->path);
                 return -1;
             }
             int32_t v32 = (int32_t)val;
             memcpy(out_img + o->text_off + r->r_offset, &v32, sizeof(v32));
         } else {
-            fprintf(stderr, "elflinker: unsupported relocation type %u\n", type);
+            fprintf(stderr, "elflinker: unsupported relocation type %u in %s\n",
+                    type, o->path);
             return -1;
         }
     }
     return 0;
 }
 
+static void free_objs(obj_t *objs, size_t n_objs) {
+    if (!objs) return;
+    for (size_t i = 0; i < n_objs; i++) {
+        free(objs[i].buf);
+    }
+    free(objs);
+}
+
 int main(int argc, char *argv[]) {
-    if (argc != 4) {
-        fprintf(stderr, "Usage: %s <obj1.o> <obj2.o> <out_exec>\n", argv[0]);
+    const char *out_path = "a.out";
+    const char **in_paths = calloc((size_t)argc, sizeof(char *));
+    if (!in_paths) return 1;
+
+    size_t n_objs = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "elflinker: -o requires an output path\n");
+                free(in_paths);
+                return 1;
+            }
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            fprintf(stderr, "Usage: %s <obj1.o> [obj2.o ...] [-o <out_exec>]\n",
+                    argv[0]);
+            free(in_paths);
+            return 0;
+        } else {
+            in_paths[n_objs++] = argv[i];
+        }
+    }
+
+    if (n_objs == 0) {
+        fprintf(stderr, "Usage: %s <obj1.o> [obj2.o ...] [-o <out_exec>]\n",
+                argv[0]);
+        free(in_paths);
         return 1;
     }
 
-    obj_t objs[2];
-    if (parse_obj(argv[1], &objs[0]) != 0 || parse_obj(argv[2], &objs[1]) != 0) {
+    obj_t *objs = calloc(n_objs, sizeof(obj_t));
+    if (!objs) {
+        free(in_paths);
         return 1;
     }
 
-    /* Layout: .text then .data, 16-byte aligned inside a single PT_LOAD */
+    for (size_t i = 0; i < n_objs; i++) {
+        if (parse_obj(in_paths[i], &objs[i]) != 0) {
+            free_objs(objs, n_objs);
+            free(in_paths);
+            return 1;
+        }
+    }
+
+    /* Layout: all .text sections then all .data sections, 16-byte aligned */
     uint64_t cursor = TEXT_OFF;
-    for (int i = 0; i < 2; i++) {
+    for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].text_idx >= 0) {
             cursor = align_up(cursor, 16);
             objs[i].text_off = cursor;
@@ -244,7 +290,7 @@ int main(int argc, char *argv[]) {
             cursor += objs[i].shdrs[objs[i].text_idx].sh_size;
         }
     }
-    for (int i = 0; i < 2; i++) {
+    for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].data_idx >= 0) {
             cursor = align_up(cursor, 16);
             objs[i].data_off = cursor;
@@ -257,22 +303,31 @@ int main(int argc, char *argv[]) {
     /* Collect global symbols & resolve _start */
     gsym_t gsyms[MAX_SYMS];
     size_t n_gsyms = 0;
-    if (collect_globals(&objs[0], gsyms, &n_gsyms) != 0 ||
-        collect_globals(&objs[1], gsyms, &n_gsyms) != 0) {
-        return 1;
+    for (size_t i = 0; i < n_objs; i++) {
+        if (collect_globals(&objs[i], gsyms, &n_gsyms) != 0) {
+            free_objs(objs, n_objs);
+            free(in_paths);
+            return 1;
+        }
     }
 
     uint64_t entry = 0;
     if (lookup_global(gsyms, n_gsyms, "_start", &entry) != 0) {
         fprintf(stderr, "elflinker: missing _start entry symbol\n");
+        free_objs(objs, n_objs);
+        free(in_paths);
         return 1;
     }
 
     /* Allocate output image and copy sections */
     uint8_t *out = calloc(1, total_size);
-    if (!out) return 1;
+    if (!out) {
+        free_objs(objs, n_objs);
+        free(in_paths);
+        return 1;
+    }
 
-    for (int i = 0; i < 2; i++) {
+    for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].text_idx >= 0) {
             const Elf64_Shdr *sh = &objs[i].shdrs[objs[i].text_idx];
             memcpy(out + objs[i].text_off, objs[i].buf + sh->sh_offset, sh->sh_size);
@@ -283,19 +338,22 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Apply PC32 / PLT32 relocations */
-    if (apply_rela_text(&objs[0], out, gsyms, n_gsyms) != 0 ||
-        apply_rela_text(&objs[1], out, gsyms, n_gsyms) != 0) {
-        free(out);
-        return 1;
+    /* Apply PC32 / PLT32 relocations across all objects */
+    for (size_t i = 0; i < n_objs; i++) {
+        if (apply_rela_text(&objs[i], out, gsyms, n_gsyms) != 0) {
+            free(out);
+            free_objs(objs, n_objs);
+            free(in_paths);
+            return 1;
+        }
     }
 
     /* Populate ELF64 header & single PT_LOAD program header */
     Elf64_Ehdr eh;
     memset(&eh, 0, sizeof(eh));
     memcpy(eh.e_ident, ELFMAG, SELFMAG);
-    eh.e_ident[EI_CLASS] = ELFCLASS64;
-    eh.e_ident[EI_DATA]  = ELFDATA2LSB;
+    eh.e_ident[EI_CLASS]   = ELFCLASS64;
+    eh.e_ident[EI_DATA]    = ELFDATA2LSB;
     eh.e_ident[EI_VERSION] = EV_CURRENT;
     eh.e_type      = ET_EXEC;
     eh.e_machine   = EM_X86_64;
@@ -320,24 +378,29 @@ int main(int argc, char *argv[]) {
     memcpy(out, &eh, sizeof(eh));
     memcpy(out + sizeof(eh), &ph, sizeof(ph));
 
-    int out_fd = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (out_fd < 0) {
         perror("open(out)");
         free(out);
+        free_objs(objs, n_objs);
+        free(in_paths);
         return 1;
     }
     if (write(out_fd, out, total_size) != (ssize_t)total_size) {
         perror("write(out)");
         close(out_fd);
         free(out);
+        free_objs(objs, n_objs);
+        free(in_paths);
         return 1;
     }
     close(out_fd);
 
+    printf("elflinker: linked %zu object(s) -> %s (%zu bytes, entry=0x%lx)\n",
+           n_objs, out_path, total_size, (unsigned long)entry);
+
     free(out);
-    free(objs[0].buf);
-    free(objs[1].buf);
-    printf("elflinker: wrote %s (%zu bytes, entry=0x%lx)\n",
-           argv[3], total_size, (unsigned long)entry);
+    free_objs(objs, n_objs);
+    free(in_paths);
     return 0;
 }

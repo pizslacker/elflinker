@@ -33,7 +33,7 @@ tests/b.o: tests/b.S
 	$(AS) -o $@ $<
 
 tests/linked_hello: $(TARGET) tests/a.o tests/b.o
-	./$(TARGET) tests/a.o tests/b.o $@
+	./$(TARGET) tests/a.o tests/b.o -o $@
 
 run: tests/linked_hello
 	./tests/linked_hello
@@ -44,7 +44,7 @@ debug: clean all
 
 test: src/elflinker.c tests/a.o tests/b.o
 	$(CC) $(SAN_FLAGS) -o elflinker_san src/elflinker.c
-	./elflinker_san tests/a.o tests/b.o tests/linked_hello_san
+	./elflinker_san tests/a.o tests/b.o -o tests/linked_hello_san
 	./tests/linked_hello_san
 	rm -f elflinker_san tests/linked_hello_san
 
