@@ -44,8 +44,9 @@ make clean
 ### Usage
 ```
 ./elflinker <obj1.o> [obj2.o ...] [-o <out_exec>]
-
 ```
+- `-o <out_exec>`: Output path for the linked ET_EXEC binary (defaults to a.out).
+- `-h`, `--help`: Print usage information and exit.
 
 The resulting executable runs directly on x86_64 Linux or through elfload:
 ```bash
