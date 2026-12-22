@@ -15,8 +15,8 @@ It merges two relocatable (/segmented) object files (`ET_REL`,`*.o`), resolves g
 
 | Segment	| Flags	| Virtual Address	| Contents |
 | :--- | :---: | :---: | :--- |
-| PT_LOAD[0]	| PF_R / PF_X	| 0x400000	| Elf64_Ehdr, 2 × Elf64_Phdr, merged .text (at 0x401000), merged .rodata |
-| PT_LOAD[1]	| PF_R / PF_W	| Page-aligned after PT_LOAD[0]	| File-backed merged .data + zero-initialized .bss (p_memsz > p_filesz) |
+| `PT_LOAD[0]`	| `PF_R` / `PF_X`	| `0x400000`	| `Elf64_Ehdr`, `2 × Elf64_Phdr`, merged `.text` (at `0x401000`), merged `.rodata` |
+| `PT_LOAD[1]`	| `PF_R` / `PF_W`	| Page-aligned after `PT_LOAD[0]`	| File-backed merged `.data` + zero-initialized `.bss` (`p_memsz > p_filesz`) |
 
 ## Project Structure
 
