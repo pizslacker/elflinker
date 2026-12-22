@@ -31,6 +31,9 @@ jobs:
       - name: Run ASan/UBSan linker test (${{ matrix.cc }})
         run: make test CC=${{ matrix.cc }}
 
+      - name: Run segment & R_X86_64_64 test (${{ matrix.cc }})
+        run: make test-segments CC=${{ matrix.cc }}
+
       - name: Run linked executable test (${{ matrix.cc }})
         run: make run CC=${{ matrix.cc }}
 
