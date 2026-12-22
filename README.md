@@ -43,7 +43,8 @@ make clean
 
 ### Usage
 ```
-./elflinker <obj1.o> <obj2.o> <out_exec>
+./elflinker <obj1.o> [obj2.o ...] [-o <out_exec>]
+
 ```
 
 The resulting executable runs directly on x86_64 Linux or through elfload:
