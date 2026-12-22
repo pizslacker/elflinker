@@ -13,22 +13,20 @@ is a minimal, zero-dependency C99 static ELF64 linker for x86_64 Linux.
 It reads one or more relocatable object files
 .RB ( ET_REL ),
 merges their
-.B .text
+.BR .text ,
+.BR .rodata ,
+.BR .data ,
 and
-.B .data
-sections at 16-byte aligned offsets inside a single
+.B .bss
+sections at 16-byte aligned offsets into two page-aligned
 .B PT_LOAD
-segment, resolves global symbols, applies PC-relative relocations, and emits a
-runnable
+segments, resolves global symbols via a dynamically growing symbol table,
+applies PC-relative and 64-bit absolute relocations, and emits a runnable
 .B ET_EXEC
 binary with executable permissions
 .RB ( 0755 ).
 .PP
-The emitted executable starts at virtual address
-.B 0x400000
-(with merged code starting at
-.BR 0x401000 )
-and can be executed directly by the Linux kernel or loaded through
+The emitted executable can be run directly by the Linux kernel or loaded through
 .BR elfload (1).
 .SH OPTIONS
 .TP
@@ -48,6 +46,37 @@ Display usage information and exit with status
 .I obj1.o [obj2.o ...]
 One or more paths to little-endian x86_64 ELF64 relocatable object files
 .RB ( ET_REL ).
+.SH SEGMENT LAYOUT
+.B elflinker
+emits two page-aligned
+.B PT_LOAD
+segments:
+.TP
+.B PT_LOAD[0] (PF_R | PF_X)
+Mapped at virtual address
+.B 0x400000
+(file offset
+.BR 0x0000 ).
+Contains the
+.BR Elf64_Ehdr ,
+program header table, merged
+.B .text
+(starting at
+.BR 0x401000 ),
+and merged
+.B .rodata
+sections.
+.TP
+.B PT_LOAD[1] (PF_R | PF_W)
+Mapped at the next page-aligned address following
+.BR PT_LOAD[0] .
+Contains file-backed merged
+.B .data
+followed by zero-initialized
+.B .bss
+.RI ( p_memsz " > " p_filesz ,
+zeroed by the kernel or
+.BR elfload (1)).
 .SH LINKING PIPELINE
 .B elflinker
 links the input objects in five steps:
@@ -56,43 +85,53 @@ Parses all input
 .B ET_REL
 files and locates
 .BR .text ,
+.BR .rodata ,
 .BR .data ,
+.BR .bss
+.RI ( SHT_NOBITS ),
 .BR .rela.text ,
+.BR .rela.rodata ,
+.BR .rela.data ,
 .BR SHT_SYMTAB ,
 and
 .B SHT_STRTAB
 sections.
 .IP \(bu 2
-Assigns virtual addresses inside a single
+Assigns virtual addresses inside separate
+.B PF_R | PF_X
+and
+.B PF_R | PF_W
 .B PT_LOAD
-segment
-.RB ( PF_R " | " PF_W " | " PF_X )
-mapped at
-.BR 0x400000 ,
-aligning each merged section to 16 bytes.
+segments, aligning each merged section to 16 bytes.
 .IP \(bu 2
 Collects all defined
 .B STB_GLOBAL
-symbols across all input objects, rejects duplicate definitions, and resolves
+symbols across all input objects into a dynamically growing symbol table,
+rejects duplicate definitions, and resolves
 .B _start
 as the ELF entry point
 .RI ( e_entry ).
 .IP \(bu 2
-Applies
+Applies relocations across
+.BR .rela.text ,
+.BR .rela.rodata ,
+and
+.BR .rela.data :
 .B R_X86_64_PC32
 and
 .B R_X86_64_PLT32
-relocations in
-.B .rela.text
 using
 .I (S + A) \- P
-with signed 32-bit overflow checking.
+(with signed 32-bit overflow checking), and
+.B R_X86_64_64
+using
+.IR S + A .
 .IP \(bu 2
 Writes the
 .BR Elf64_Ehdr ,
-single
-.BR Elf64_Phdr ,
-zero-padded header region, and patched section bytes to
+two
+.BR Elf64_Phdr
+entries, zero-padded alignment gaps, and patched section bytes to
 .I out_exec
 with mode
 .BR 0755 .
@@ -119,13 +158,19 @@ elflinker tests/a.o tests/b.o -o tests/linked_hello
 .fi
 .RE
 .PP
-Link objects using the default output name
-.RB ( a.out ):
+Link objects exercising
+.BR .rodata ,
+.BR .bss ,
+and
+.B R_X86_64_64
+relocations:
 .PP
 .RS
 .nf
-elflinker tests/a.o tests/b.o
-\&./a.out
+as -o tests/c.o tests/c.S
+as -o tests/d.o tests/d.S
+elflinker tests/c.o tests/d.o -o tests/linked_segtest
+\&./tests/linked_segtest
 .fi
 .RE
 .PP
@@ -134,7 +179,7 @@ Run the linked output through
 .PP
 .RS
 .nf
-elfload ./tests/linked_hello
+elfload ./tests/linked_segtest
 .fi
 .RE
 .SH LICENSE
