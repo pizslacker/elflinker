@@ -21,6 +21,13 @@ elflinker/
 └── README.md              # Project overview and usage
 ```
 
+## New Memory & File Laoyout
+
+| Segment	| Flags	| Virtual Address	| File Offset	| Contents
+| :--- | :---: | :---: | :---: | ---: |
+| PT_LOAD[0]	| PF_R | PF_X	| 0x400000	| 0x0000	| Elf64_Ehdr, 2 × Elf64_Phdr, .text, .rodata |
+| PT_LOAD[1]	| PF_R | PF_W	| align_up(rx_end, 0x1000)	| align_up(rx_end_off, 0x1000)	| .data (file-backed) + .bss (p_memsz > p_filesz, zeroed by the kernel / elfload) |
+
 ## Build, Test & Run
 
 Requires gcc (or clang), binutils (as), and make on x86_64 Linux.
