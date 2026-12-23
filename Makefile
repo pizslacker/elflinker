@@ -16,7 +16,7 @@ SAN_FLAGS := -std=c99 -g3 -Wall -Wextra -Wpedantic -Wshadow -Isrc \
 SRCS := src/elflinker.c
 OBJS := $(SRCS:.c=.o)
 
-.PHONY: all debug test test-segments run install uninstall clean
+.PHONY: all debug test test-segments test-symtab run install uninstall clean
 
 all: $(TARGET)
 
@@ -40,6 +40,11 @@ tests/d.o: tests/d.S
 
 tests/linked_hello: $(TARGET) tests/a.o tests/b.o
 	./$(TARGET) tests/a.o tests/b.o -o $@
+
+test-symtab: tests/test_symtab.c
+	$(CC) $(SAN_FLAGS) -o tests/test_symtab tests/test_symtab.c
+	./tests/test_symtab
+	rm -f tests/test_symtab
 
 run: tests/linked_hello
 	./tests/linked_hello
@@ -71,4 +76,5 @@ uninstall:
 clean:
 	rm -f $(OBJS) $(TARGET) elflinker_san \
 	      tests/a.o tests/b.o tests/c.o tests/d.o \
-	      tests/linked_hello tests/linked_hello_san tests/linked_segtest_san
+	      tests/linked_hello tests/linked_hello_san tests/linked_segtest_san \
+	      tests/test_symtab
