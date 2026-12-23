@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-
+      
       - name: Install build tools
         run: |
           sudo apt-get update
@@ -28,11 +28,18 @@ jobs:
       - name: Build elflinker (${{ matrix.cc }})
         run: make clean && make CC=${{ matrix.cc }}
 
+      - name: Run symtab_t unit test (${{ matrix.cc }})
+        run: make test-symtab CC=${{ matrix.cc }}
+
       - name: Run ASan/UBSan linker test (${{ matrix.cc }})
         run: make test CC=${{ matrix.cc }}
 
+      - name: Run segment & R_X86_64_64 test (${{ matrix.cc }})
+        run: make test-segments CC=${{ matrix.cc }}
+
       - name: Run linked executable test (${{ matrix.cc }})
         run: make run CC=${{ matrix.cc }}
+
 
   lint-and-deb:
     name: Manpage Lint
