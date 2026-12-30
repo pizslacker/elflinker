@@ -16,9 +16,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define BASE_ADDR  0x400000UL
-#define PAGE_SIZE  0x1000UL
-#define TEXT_OFF   0x1000UL
+#define BASE_ADDR    0x400000UL
+#define PAGE_SIZE    0x1000UL
+#define TEXT_OFF     0x1000UL
+
+#define AR_MAGIC     "!<arch>\n"
+#define AR_MAGIC_LEN 8
+#define AR_HDR_LEN   60
+#define AR_FMAG      "`\n"
 
 /* Output section indices */
 enum {
@@ -90,6 +95,7 @@ typedef struct {
     const char       *path;
     uint8_t          *buf;
     size_t            len;
+    int               owns_buf; /* 1 for standalone .o, 0 for .a slice */
     const Elf64_Ehdr *eh;
     const Elf64_Shdr *shdrs;
     const char       *shstrtab;
@@ -116,6 +122,21 @@ typedef struct {
     uint64_t          rodata_off;
     uint64_t          data_off;
 } obj_t;
+
+typedef struct {
+    const char *name;
+    uint8_t    *data;
+    size_t      size;
+    int         pulled;
+} ar_member_t;
+
+typedef struct {
+    const char  *path;
+    uint8_t     *buf;
+    size_t       len;
+    ar_member_t *members;
+    size_t       n_members;
+} archive_t;
 
 static void symtab_free(symtab_t *st) {
     free(st->items);
@@ -166,7 +187,7 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
     if (fd < 0) return NULL;
 
     struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
         close(fd);
         return NULL;
     }
@@ -199,9 +220,13 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
     return buf;
 }
 
-static int parse_obj(const char *path, obj_t *o) {
+static int parse_obj_mem(const char *path, uint8_t *buf, size_t len,
+                         int owns_buf, obj_t *o) {
     memset(o, 0, sizeof(*o));
     o->path            = path;
+    o->buf             = buf;
+    o->len             = len;
+    o->owns_buf        = owns_buf;
     o->text_idx        = -1;
     o->rodata_idx      = -1;
     o->data_idx        = -1;
@@ -211,9 +236,8 @@ static int parse_obj(const char *path, obj_t *o) {
     o->rela_data_idx   = -1;
     o->symtab_idx      = -1;
 
-    o->buf = read_file(path, &o->len);
-    if (!o->buf) {
-        fprintf(stderr, "elflinker: cannot read %s\n", path);
+    if (len < sizeof(Elf64_Ehdr)) {
+        fprintf(stderr, "elflinker: %s is too small to be an ELF64 object\n", path);
         return -1;
     }
 
@@ -262,6 +286,76 @@ static int parse_obj(const char *path, obj_t *o) {
     return 0;
 }
 
+static int is_ar_file(const uint8_t *buf, size_t len) {
+    return len >= AR_MAGIC_LEN && memcmp(buf, AR_MAGIC, AR_MAGIC_LEN) == 0;
+}
+
+static size_t parse_ar_decimal(const char *field, size_t n) {
+    size_t val = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (field[i] == ' ' || field[i] == '\0') break;
+        if (field[i] < '0' || field[i] > '9') return 0;
+        val = val * 10 + (size_t)(field[i] - '0');
+    }
+    return val;
+}
+
+static int parse_ar(const char *path, uint8_t *buf, size_t len, archive_t *ar) {
+    memset(ar, 0, sizeof(*ar));
+    ar->path = path;
+    ar->buf  = buf;
+    ar->len  = len;
+
+    size_t off = AR_MAGIC_LEN;
+    size_t cap = 0;
+
+    while (off + AR_HDR_LEN <= len) {
+        const char *hdr = (const char *)(buf + off);
+        if (memcmp(hdr + 58, AR_FMAG, 2) != 0) {
+            fprintf(stderr, "elflinker: corrupt ar header in %s at 0x%zx\n",
+                    path, off);
+            return -1;
+        }
+
+        size_t msize = parse_ar_decimal(hdr + 48, 10);
+        size_t data_off = off + AR_HDR_LEN;
+        if (data_off + msize > len) {
+            fprintf(stderr, "elflinker: truncated ar member in %s\n", path);
+            return -1;
+        }
+
+        /* Skip symbol index ("/", "/SYM64/") and GNU string table ("//") */
+        int is_meta = (hdr[0] == '/' &&
+                       (hdr[1] == ' ' || hdr[1] == '/' ||
+                        memcmp(hdr, "/SYM64/", 7) == 0));
+
+        if (!is_meta && msize >= sizeof(Elf64_Ehdr) &&
+            memcmp(buf + data_off, ELFMAG, SELFMAG) == 0) {
+            if (ar->n_members == cap) {
+                size_t new_cap = (cap == 0) ? 16 : cap * 2;
+                ar_member_t *grown = realloc(ar->members,
+                                             new_cap * sizeof(ar_member_t));
+                if (!grown) return -1;
+                ar->members = grown;
+                cap = new_cap;
+            }
+            uint8_t *copy = malloc(msize);
+            if (!copy) return -1;
+            memcpy(copy, buf + data_off, msize);
+
+            ar->members[ar->n_members].name   = path;
+            ar->members[ar->n_members].data   = copy;
+            ar->members[ar->n_members].size   = msize;
+            ar->members[ar->n_members].pulled = 0;
+            ar->n_members++;
+        }
+
+        off = data_off + msize;
+        if (off & 1UL) off++; /* ar members are 2-byte aligned */
+    }
+    return 0;
+}
+
 static uint64_t sym_section_va(const obj_t *o, uint16_t shndx) {
     if (shndx == o->text_idx)   return o->text_va;
     if (shndx == o->rodata_idx) return o->rodata_va;
@@ -298,6 +392,35 @@ static int collect_globals(const obj_t *o, symtab_t *st) {
         if (symtab_add(st, name, sec_va + sym->st_value, sym->st_size,
                        out_shndx, type) != 0) {
             return -1;
+        }
+    }
+    return 0;
+}
+
+static int obj_defines_sym(const obj_t *o, const char *name) {
+    for (size_t i = 0; i < o->nsyms; i++) {
+        const Elf64_Sym *sym = &o->syms[i];
+        if (ELF64_ST_BIND(sym->st_info) != STB_GLOBAL) continue;
+        if (sym->st_shndx == SHN_UNDEF) continue;
+        if (strcmp(o->strtab + sym->st_name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int member_satisfies_any(const obj_t *cand,
+                                const obj_t *objs, size_t n_objs,
+                                const symtab_t *gsyms) {
+    for (size_t i = 0; i < n_objs; i++) {
+        const obj_t *o = &objs[i];
+        for (size_t j = 0; j < o->nsyms; j++) {
+            const Elf64_Sym *sym = &o->syms[j];
+            if (ELF64_ST_BIND(sym->st_info) != STB_GLOBAL) continue;
+            if (sym->st_shndx != SHN_UNDEF) continue;
+
+            const char *name = o->strtab + sym->st_name;
+            uint64_t existing = 0;
+            if (symtab_lookup(gsyms, name, &existing) == 0) continue;
+            if (obj_defines_sym(cand, name)) return 1;
         }
     }
     return 0;
@@ -357,59 +480,144 @@ static int apply_rela_section(const obj_t *o, int rela_idx,
 static void free_objs(obj_t *objs, size_t n_objs) {
     if (!objs) return;
     for (size_t i = 0; i < n_objs; i++) {
-        free(objs[i].buf);
+        if (objs[i].owns_buf) {
+            free(objs[i].buf);
+        }
     }
     free(objs);
 }
 
+static void free_archives(archive_t *ars, size_t n_ars) {
+    if (!ars) return;
+    for (size_t i = 0; i < n_ars; i++) {
+        for (size_t m = 0; m < ars[i].n_members; m++) {
+            if (!ars[i].members[m].pulled) {
+                free(ars[i].members[m].data);
+            }
+        }
+        free(ars[i].members);
+        free(ars[i].buf);
+    }
+    free(ars);
+}
+
 int main(int argc, char *argv[]) {
+    int rc = 1;
     const char *out_path = "a.out";
     const char **in_paths = calloc((size_t)argc, sizeof(char *));
     if (!in_paths) return 1;
 
-    size_t n_objs = 0;
+    obj_t     *objs         = NULL;
+    size_t     n_objs       = 0, cap_objs = 0;
+    archive_t *ars          = NULL;
+    size_t     n_ars        = 0, cap_ars  = 0;
+    symtab_t   gsyms        = { 0 };
+    buf_t      symtab_buf   = { 0 };
+    buf_t      strtab_buf   = { 0 };
+    buf_t      shstrtab_buf = { 0 };
+    uint8_t   *out          = NULL;
+
+    size_t n_inputs = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "elflinker: -o requires an output path\n");
-                free(in_paths);
-                return 1;
+                goto cleanup;
             }
             out_path = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            fprintf(stderr, "Usage: %s <obj1.o> [obj2.o ...] [-o <out_exec>]\n",
+            fprintf(stderr, "Usage: %s <obj1.o|lib.a> [...] [-o <out_exec>]\n",
                     argv[0]);
-            free(in_paths);
-            return 0;
+            rc = 0;
+            goto cleanup;
         } else {
-            in_paths[n_objs++] = argv[i];
+            in_paths[n_inputs++] = argv[i];
         }
     }
 
-    if (n_objs == 0) {
-        fprintf(stderr, "Usage: %s <obj1.o> [obj2.o ...] [-o <out_exec>]\n",
+    if (n_inputs == 0) {
+        fprintf(stderr, "Usage: %s <obj1.o|lib.a> [...] [-o <out_exec>]\n",
                 argv[0]);
-        free(in_paths);
-        return 1;
+        goto cleanup;
     }
 
-    obj_t *objs = calloc(n_objs, sizeof(obj_t));
-    if (!objs) {
-        free(in_paths);
-        return 1;
+    /* Classify inputs into standalone .o objects and .a archives */
+    for (size_t i = 0; i < n_inputs; i++) {
+        size_t flen = 0;
+        uint8_t *fbuf = read_file(in_paths[i], &flen);
+        if (!fbuf) {
+            fprintf(stderr, "elflinker: cannot read %s\n", in_paths[i]);
+            goto cleanup;
+        }
+
+        if (is_ar_file(fbuf, flen)) {
+            if (n_ars == cap_ars) {
+                size_t new_cap = (cap_ars == 0) ? 8 : cap_ars * 2;
+                archive_t *grown = realloc(ars, new_cap * sizeof(archive_t));
+                if (!grown) { free(fbuf); goto cleanup; }
+                ars = grown;
+                cap_ars = new_cap;
+            }
+            if (parse_ar(in_paths[i], fbuf, flen, &ars[n_ars]) != 0) {
+                free(fbuf);
+                goto cleanup;
+            }
+            n_ars++;
+        } else {
+            if (n_objs == cap_objs) {
+                size_t new_cap = (cap_objs == 0) ? 16 : cap_objs * 2;
+                obj_t *grown = realloc(objs, new_cap * sizeof(obj_t));
+                if (!grown) { free(fbuf); goto cleanup; }
+                objs = grown;
+                cap_objs = new_cap;
+            }
+            if (parse_obj_mem(in_paths[i], fbuf, flen, 1, &objs[n_objs]) != 0) {
+                free(fbuf);
+                goto cleanup;
+            }
+            n_objs++;
+        }
     }
 
+    /* Seed symtab_t with explicit .o objects, then pull needed .a members */
     for (size_t i = 0; i < n_objs; i++) {
-        if (parse_obj(in_paths[i], &objs[i]) != 0) {
-            free_objs(objs, n_objs);
-            free(in_paths);
-            return 1;
+        if (collect_globals(&objs[i], &gsyms) != 0) goto cleanup;
+    }
+
+    int progress = 1;
+    while (progress && n_ars > 0) {
+        progress = 0;
+        for (size_t a = 0; a < n_ars; a++) {
+            for (size_t m = 0; m < ars[a].n_members; m++) {
+                ar_member_t *mem = &ars[a].members[m];
+                if (mem->pulled) continue;
+
+                obj_t cand;
+                if (parse_obj_mem(mem->name, mem->data, mem->size, 1, &cand) != 0) {
+                    goto cleanup;
+                }
+
+                if (member_satisfies_any(&cand, objs, n_objs, &gsyms)) {
+                    if (n_objs == cap_objs) {
+                        size_t new_cap = (cap_objs == 0) ? 16 : cap_objs * 2;
+                        obj_t *grown = realloc(objs, new_cap * sizeof(obj_t));
+                        if (!grown) goto cleanup;
+                        objs = grown;
+                        cap_objs = new_cap;
+                    }
+                    objs[n_objs] = cand;
+                    if (collect_globals(&objs[n_objs], &gsyms) != 0) goto cleanup;
+                    n_objs++;
+                    mem->pulled = 1;
+                    progress = 1;
+                }
+            }
         }
     }
 
     /* Segment 0 (PF_R | PF_X): headers + .text + .rodata */
-    uint64_t rx_cursor  = TEXT_OFF;
-    uint64_t text_off0  = rx_cursor;
+    uint64_t rx_cursor = TEXT_OFF;
+    uint64_t text_off0 = rx_cursor;
     for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].text_idx >= 0) {
             rx_cursor = align_up(rx_cursor, 16);
@@ -462,54 +670,30 @@ int main(int argc, char *argv[]) {
     uint64_t bss_sz   = bss_cursor - bss_off0;
     uint64_t rw_memsz = bss_cursor - rw_off;
 
-    /* Collect global symbols & resolve _start */
-    symtab_t gsyms = { 0 };
+    /* Re-collect final virtual addresses now that section layout is fixed */
+    symtab_free(&gsyms);
     for (size_t i = 0; i < n_objs; i++) {
-        if (collect_globals(&objs[i], &gsyms) != 0) {
-            symtab_free(&gsyms);
-            free_objs(objs, n_objs);
-            free(in_paths);
-            return 1;
-        }
+        if (collect_globals(&objs[i], &gsyms) != 0) goto cleanup;
     }
 
     uint64_t entry = 0;
     if (symtab_lookup(&gsyms, "_start", &entry) != 0) {
         fprintf(stderr, "elflinker: missing _start entry symbol\n");
-        symtab_free(&gsyms);
-        free_objs(objs, n_objs);
-        free(in_paths);
-        return 1;
+        goto cleanup;
     }
 
     /* Build .symtab, .strtab, and .shstrtab (non-alloc metadata sections) */
-    buf_t symtab_buf   = { 0 };
-    buf_t strtab_buf   = { 0 };
-    buf_t shstrtab_buf = { 0 };
-
     Elf64_Sym null_sym;
     memset(&null_sym, 0, sizeof(null_sym));
     if (buf_append(&symtab_buf, &null_sym, sizeof(null_sym)) != 0 ||
         buf_add_str(&strtab_buf, "", NULL) != 0) {
-        buf_free(&symtab_buf);
-        buf_free(&strtab_buf);
-        buf_free(&shstrtab_buf);
-        symtab_free(&gsyms);
-        free_objs(objs, n_objs);
-        free(in_paths);
-        return 1;
+        goto cleanup;
     }
 
     for (size_t i = 0; i < gsyms.len; i++) {
         uint32_t name_off = 0;
         if (buf_add_str(&strtab_buf, gsyms.items[i].name, &name_off) != 0) {
-            buf_free(&symtab_buf);
-            buf_free(&strtab_buf);
-            buf_free(&shstrtab_buf);
-            symtab_free(&gsyms);
-            free_objs(objs, n_objs);
-            free(in_paths);
-            return 1;
+            goto cleanup;
         }
 
         Elf64_Sym s;
@@ -522,13 +706,7 @@ int main(int argc, char *argv[]) {
         s.st_size  = gsyms.items[i].size;
 
         if (buf_append(&symtab_buf, &s, sizeof(s)) != 0) {
-            buf_free(&symtab_buf);
-            buf_free(&strtab_buf);
-            buf_free(&shstrtab_buf);
-            symtab_free(&gsyms);
-            free_objs(objs, n_objs);
-            free(in_paths);
-            return 1;
+            goto cleanup;
         }
     }
 
@@ -542,32 +720,18 @@ int main(int argc, char *argv[]) {
         buf_add_str(&shstrtab_buf, ".symtab", &shname_symtab) != 0 ||
         buf_add_str(&shstrtab_buf, ".strtab", &shname_strtab) != 0 ||
         buf_add_str(&shstrtab_buf, ".shstrtab", &shname_shstrtab) != 0) {
-        buf_free(&symtab_buf);
-        buf_free(&strtab_buf);
-        buf_free(&shstrtab_buf);
-        symtab_free(&gsyms);
-        free_objs(objs, n_objs);
-        free(in_paths);
-        return 1;
+        goto cleanup;
     }
 
     /* Lay out metadata sections & section header table after loadable data */
-    uint64_t symtab_off   = align_up(total_load_size, 8);
-    uint64_t strtab_off   = symtab_off + symtab_buf.len;
-    uint64_t shstrtab_off = strtab_off + strtab_buf.len;
-    uint64_t shdrs_off    = align_up(shstrtab_off + shstrtab_buf.len, 8);
+    uint64_t symtab_off      = align_up(total_load_size, 8);
+    uint64_t strtab_off      = symtab_off + symtab_buf.len;
+    uint64_t shstrtab_off    = strtab_off + strtab_buf.len;
+    uint64_t shdrs_off       = align_up(shstrtab_off + shstrtab_buf.len, 8);
     uint64_t total_file_size = shdrs_off + (OUT_SHN_COUNT * sizeof(Elf64_Shdr));
 
-    uint8_t *out = calloc(1, (size_t)total_file_size);
-    if (!out) {
-        buf_free(&symtab_buf);
-        buf_free(&strtab_buf);
-        buf_free(&shstrtab_buf);
-        symtab_free(&gsyms);
-        free_objs(objs, n_objs);
-        free(in_paths);
-        return 1;
-    }
+    out = calloc(1, (size_t)total_file_size);
+    if (!out) goto cleanup;
 
     /* Copy .text, .rodata, .data into loadable segments */
     for (size_t i = 0; i < n_objs; i++) {
@@ -596,14 +760,7 @@ int main(int argc, char *argv[]) {
             apply_rela_section(&objs[i], objs[i].rela_data_idx,
                                objs[i].data_va, objs[i].data_off,
                                out, &gsyms) != 0) {
-            free(out);
-            buf_free(&symtab_buf);
-            buf_free(&strtab_buf);
-            buf_free(&shstrtab_buf);
-            symtab_free(&gsyms);
-            free_objs(objs, n_objs);
-            free(in_paths);
-            return 1;
+            goto cleanup;
         }
     }
 
@@ -720,39 +877,28 @@ int main(int argc, char *argv[]) {
     int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (out_fd < 0) {
         perror("open(out)");
-        free(out);
-        buf_free(&symtab_buf);
-        buf_free(&strtab_buf);
-        buf_free(&shstrtab_buf);
-        symtab_free(&gsyms);
-        free_objs(objs, n_objs);
-        free(in_paths);
-        return 1;
+        goto cleanup;
     }
     if (write(out_fd, out, (size_t)total_file_size) != (ssize_t)total_file_size) {
         perror("write(out)");
         close(out_fd);
-        free(out);
-        buf_free(&symtab_buf);
-        buf_free(&strtab_buf);
-        buf_free(&shstrtab_buf);
-        symtab_free(&gsyms);
-        free_objs(objs, n_objs);
-        free(in_paths);
-        return 1;
+        goto cleanup;
     }
     close(out_fd);
 
     printf("elflinker: linked %zu object(s) -> %s (%zu bytes, %zu globals, entry=0x%lx)\n",
            n_objs, out_path, (size_t)total_file_size, gsyms.len,
            (unsigned long)entry);
+    rc = 0;
 
+cleanup:
     free(out);
     buf_free(&symtab_buf);
     buf_free(&strtab_buf);
     buf_free(&shstrtab_buf);
     symtab_free(&gsyms);
     free_objs(objs, n_objs);
+    free_archives(ars, n_ars);
     free(in_paths);
-    return 0;
+    return rc;
 }
