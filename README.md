@@ -36,7 +36,7 @@ elflinker/
 | Segment	| Flags	| Virtual Address	| Contents |
 | :--- | :---: | :---: | :---: | :--- |
 | `PT_LOAD[0]`	| `PF_R / PF_X`	| `0x400000`	| `Elf64_Ehdr, 2 × Elf64_Phdr, .text, .rodata` |
-| `PT_LOAD[1]`	| `PF_R / PF_W`	| Page-aligned after `PT_LOAD[0]``	| File-backed merged `.data` + zero-initialized `.bss` (`p_memsz` > `p_filesz`) |
+| `PT_LOAD[1]`	| `PF_R / PF_W`	| Page-aligned after `PT_LOAD[0]`	| File-backed merged `.data` + zero-initialized `.bss` (`p_memsz` > `p_filesz`) |
 | Metadata | _(non-alloc)_ |	—	| `.symtab`, `.strtab`, `.shstrtab`, and 8-entry section header table |
 
 ## Build, Test & Run
