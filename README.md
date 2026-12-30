@@ -17,25 +17,27 @@ It merges two relocatable (/segmented) object files (`ET_REL`,`*.o`), resolves g
 elflinker/
 ├── .github/
 │   └── workflows/
-│       └── main.yml       # GitHub Actions CI (GCC + Clang matrix, make test, make run)
+│       └── main.yml       # GitHub Actions CI (GCC + Clang matrix, all ASan/UBSan tests)
 ├── src/
-│   └── elflinker.c        # ET_REL parser, dynamic symbol table, relocator, ET_EXEC emitter
+│   └── elflinker.c        # ET_REL/ar parser, dynamic symtab, relocator, ET_EXEC emitter
 ├── tests/
 │   ├── a.S                # Entry point (_start) calling across object boundaries
 │   ├── b.S                # Target routine using RIP-relative addressing
 │   ├── c.S                # .bss buffer and R_X86_64_64 pointers in .data
-│   └── d.S                # .section .rodata string and routine dereferencing R_X86_64_64
+│   ├── d.S                # .section .rodata string and routine dereferencing R_X86_64_64
+│   └── test_symtab.c      # Standalone unit test for symtab_t growth and duplicate checks
 ├── elflinker.1            # groff manual page
-├── Makefile               # C99 build, debug, test, test-segments, run, install, uninstall
+├── Makefile               # C99 build, debug, test targets, run, install, uninstall
 └── README.md              # Project overview and usage
 ```
 
 ## New Memory & File Laoyout
 
-| Segment	| Flags	| Virtual Address	| File Offset	| Contents
-| :--- | :---: | :---: | :---: | ---: |
-| `PT_LOAD[0]`	| `PF_R / PF_X`	| `0x400000`	| `0x0000`	| `Elf64_Ehdr, 2 × Elf64_Phdr, .text, .rodata` |
-| `PT_LOAD[1]`	| `PF_R / PF_W`	| `align_up(rx_end, 0x1000)`	| `align_up(rx_end_off, 0x1000)`	| `.data` (file-backed) + `.bss` (`p_memsz` > `p_filesz`, zeroed by the kernel / `elfload`) |
+| Segment	| Flags	| Virtual Address	| Contents |
+| :--- | :---: | :---: | :---: | :--- |
+| `PT_LOAD[0]`	| `PF_R / PF_X`	| `0x400000`	| `Elf64_Ehdr, 2 × Elf64_Phdr, .text, .rodata` |
+| `PT_LOAD[1]`	| `PF_R / PF_W`	| Page-aligned after `PT_LOAD[0]``	| File-backed merged `.data` + zero-initialized `.bss` (`p_memsz` > `p_filesz`) |
+| Metadata | _(non-alloc)_ |	—	| `.symtab`, `.strtab`, `.shstrtab`, and 8-entry section header table |
 
 ## Build, Test & Run
 
@@ -65,11 +67,11 @@ The resulting executable runs directly on x86_64 Linux or through elfload:
 
 ### How It Works
 
-1. **Parse inputs**: Reads both ET_REL object files and locates .text, .data, .rela.text, SHT_SYMTAB, and SHT_STRTAB sections.
-2. **Assign addresses**: Places merged .text and .data sections at 16-byte aligned offsets inside a single PT_LOAD segment starting at 0x400000 (with code at 0x401000).
-3. **Resolve symbols**: Collects all defined STB_GLOBAL symbols, rejects duplicates, and locates _start for e_entry.
-4. **Apply relocations**: Evaluates (S + A) - P for R_X86_64_PC32 and R_X86_64_PLT32 entries in .rela.text, checking for signed 32-bit overflow.
-5. **Emit executable**: Writes the Elf64_Ehdr, single Elf64_Phdr, zero-padded header region, and patched section bytes with mode 0755.
+1. **Parse inputs & archives**: Classifies inputs into standalone ET_REL object files and standard ar archives (`!<arch>\n`), skipping `/`, `//`, and `/SYM64/` metadata members. Archive members are copied into aligned heap buffers before ELF parsing.
+2. **Demand-pull resolution**: Seeds `symtab_t` with explicit `.o` globals and loops over archive members, pulling in only those that satisfy currently undefined symbols (handling transitive dependencies automatically).
+3. **Assign addresses**: Places merged `.text`/`.rodata` into `PT_LOAD[0]` (`PF_R` | `PF_X`) and `.data`/`.bss` into `PT_LOAD[1]` (`PF_R` | `PF_W`), aligning each section to 16 bytes, then resolves final virtual addresses and `_start`.
+4. **Apply relocations**: Evaluates `(S + A) - P` for `R_X86_64_PC32` and `R_X86_64_PLT32` (with signed 32-bit overflow checking) and `S + A` for `R_X86_64_64` across `.rela.text`, `.rela.rodata`, and `.rela.data`.
+5. **Emit executable**: Writes the `Elf64_Ehdr`, two `Elf64_Phdr` entries, patched section bytes, `.symtab`, `.strtab`, `.shstrtab`, and the section header table with mode `0755`.
 
 
 ## License
