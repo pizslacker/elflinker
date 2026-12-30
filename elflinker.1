@@ -1,18 +1,20 @@
-.TH ELFLINKER 1 "December 2026" "elflinker 1.0" "User Commands"
+.TH ELFLINKER 1 "December 2026" "elflinker 1.1" "User Commands"
 .SH NAME
 elflinker \- minimal zero-dependency static ELF64 linker for x86_64 Linux
 .SH SYNOPSIS
 .B elflinker
-.I obj1.o
-.RI [ obj2.o ... ]
+.I obj1.o|lib.a
+.RI [ ... ]
 .RB [ \-o
 .IR out_exec ]
 .SH DESCRIPTION
 .B elflinker
 is a minimal, zero-dependency C99 static ELF64 linker for x86_64 Linux.
 It reads one or more relocatable object files
-.RB ( ET_REL ),
-merges their
+.RB ( ET_REL )
+and static archives
+.RB ( .a ),
+pulls in archive members on demand to satisfy undefined symbols, merges
 .BR .text ,
 .BR .rodata ,
 .BR .data ,
@@ -24,10 +26,21 @@ segments, resolves global symbols via a dynamically growing symbol table,
 applies PC-relative and 64-bit absolute relocations, and emits a runnable
 .B ET_EXEC
 binary with executable permissions
-.RB ( 0755 ).
+.RB ( 0755 )
+and non-alloc
+.BR .symtab ,
+.BR .strtab ,
+and
+.B .shstrtab
+metadata sections.
 .PP
 The emitted executable can be run directly by the Linux kernel or loaded through
-.BR elfload (1).
+.BR elfload (1),
+and inspected with
+.BR nm (1),
+.BR objdump (1),
+and
+.BR readelf (1).
 .SH OPTIONS
 .TP
 .BI \-o " out_exec"
@@ -43,14 +56,18 @@ Display usage information and exit with status
 .BR 0 .
 .SH ARGUMENTS
 .TP
-.I obj1.o [obj2.o ...]
+.I obj1.o|lib.a [...]
 One or more paths to little-endian x86_64 ELF64 relocatable object files
-.RB ( ET_REL ).
-.SH SEGMENT LAYOUT
+.RB ( ET_REL )
+or standard POSIX/GNU
+.BR ar (1)
+static archives
+.RB ( !<arch> ).
+.SH SEGMENT & SECTION LAYOUT
 .B elflinker
 emits two page-aligned
 .B PT_LOAD
-segments:
+segments followed by non-alloc metadata sections:
 .TP
 .B PT_LOAD[0] (PF_R | PF_X)
 Mapped at virtual address
@@ -77,40 +94,52 @@ followed by zero-initialized
 .RI ( p_memsz " > " p_filesz ,
 zeroed by the kernel or
 .BR elfload (1)).
+.TP
+.B Metadata Sections (.symtab, .strtab, .shstrtab)
+Appended after the loadable segment data and referenced by the section header table
+.RI ( e_shoff ", " e_shnum ", " e_shstrndx ).
+Because they are not part of either
+.B PT_LOAD
+segment, they do not increase runtime memory usage while allowing
+.BR nm (1)
+and
+.BR objdump (1)
+to display real symbol names.
 .SH LINKING PIPELINE
 .B elflinker
-links the input objects in five steps:
+links the input objects and archives in six steps:
 .IP \(bu 2
-Parses all input
+Classifies inputs into standalone
 .B ET_REL
-files and locates
-.BR .text ,
-.BR .rodata ,
-.BR .data ,
-.BR .bss
-.RI ( SHT_NOBITS ),
-.BR .rela.text ,
-.BR .rela.rodata ,
-.BR .rela.data ,
-.BR SHT_SYMTAB ,
-and
-.B SHT_STRTAB
-sections.
+objects and
+.BR ar (1)
+archives (magic
+.BR !<arch> ),
+skipping archive metadata members
+.RB ( / ,
+.BR // ,
+.BR /SYM64/ ).
+Each archive member is copied into an aligned heap buffer before ELF parsing.
+.IP \(bu 2
+Parses all standalone objects, seeds the dynamically growing symbol table with
+their defined
+.B STB_GLOBAL
+symbols, and runs a fixed-point loop pulling in only those archive members
+that satisfy currently undefined symbols.
 .IP \(bu 2
 Assigns virtual addresses inside separate
 .B PF_R | PF_X
 and
 .B PF_R | PF_W
 .B PT_LOAD
-segments, aligning each merged section to 16 bytes.
+segments, aligning each merged section to 16 bytes, and re-collects final
+symbol virtual addresses.
 .IP \(bu 2
-Collects all defined
-.B STB_GLOBAL
-symbols across all input objects into a dynamically growing symbol table,
-rejects duplicate definitions, and resolves
+Resolves
 .B _start
 as the ELF entry point
-.RI ( e_entry ).
+.RI ( e_entry )
+and rejects duplicate global definitions.
 .IP \(bu 2
 Applies relocations across
 .BR .rela.text ,
@@ -131,7 +160,11 @@ Writes the
 .BR Elf64_Ehdr ,
 two
 .BR Elf64_Phdr
-entries, zero-padded alignment gaps, and patched section bytes to
+entries, patched section bytes,
+.BR .symtab ,
+.BR .strtab ,
+.BR .shstrtab ,
+and the 8-entry section header table to
 .I out_exec
 with mode
 .BR 0755 .
@@ -141,6 +174,8 @@ Returns
 on success.
 If an input file cannot be read, fails ELF64
 .B ET_REL
+or
+.BR ar (1)
 validation, contains duplicate or undefined symbols, or triggers an
 unsupported or overflowing relocation,
 .B elflinker
@@ -155,6 +190,17 @@ as -o tests/a.o tests/a.S
 as -o tests/b.o tests/b.S
 elflinker tests/a.o tests/b.o -o tests/linked_hello
 \&./tests/linked_hello
+.fi
+.RE
+.PP
+Link an object against a static archive and inspect symbols:
+.PP
+.RS
+.nf
+ar rcs tests/libb.a tests/b.o
+elflinker tests/a.o tests/libb.a -o tests/linked_from_ar
+\&./tests/linked_from_ar
+nm tests/linked_from_ar
 .fi
 .RE
 .PP
@@ -184,10 +230,10 @@ elfload ./tests/linked_segtest
 .RE
 .SH LICENSE
 MIT License.
-.SH AUTHOR
-Written by k!M (pizslacker).
 .SH SEE ALSO
 .BR elfload (1),
 .BR elf (5),
+.BR ar (1),
 .BR ld (1),
+.BR nm (1),
 .BR as (1)
