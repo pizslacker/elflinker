@@ -20,13 +20,64 @@
 #define PAGE_SIZE  0x1000UL
 #define TEXT_OFF   0x1000UL
 
+/* Output section indices */
+enum {
+    OUT_SHN_NULL     = 0,
+    OUT_SHN_TEXT     = 1,
+    OUT_SHN_RODATA   = 2,
+    OUT_SHN_DATA     = 3,
+    OUT_SHN_BSS      = 4,
+    OUT_SHN_SYMTAB   = 5,
+    OUT_SHN_STRTAB   = 6,
+    OUT_SHN_SHSTRTAB = 7,
+    OUT_SHN_COUNT    = 8
+};
+
 static uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1UL) & ~(a - 1UL);
 }
 
 typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} buf_t;
+
+static void buf_free(buf_t *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len  = 0;
+    b->cap  = 0;
+}
+
+static int buf_append(buf_t *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t new_cap = (b->cap == 0) ? 128 : b->cap;
+        while (new_cap < b->len + n) {
+            if (new_cap > SIZE_MAX / 2) return -1;
+            new_cap *= 2;
+        }
+        uint8_t *grown = realloc(b->data, new_cap);
+        if (!grown) return -1;
+        b->data = grown;
+        b->cap  = new_cap;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 0;
+}
+
+static int buf_add_str(buf_t *b, const char *s, uint32_t *out_off) {
+    if (out_off) *out_off = (uint32_t)b->len;
+    return buf_append(b, s, strlen(s) + 1);
+}
+
+typedef struct {
     const char *name;
     uint64_t    addr;
+    uint64_t    size;
+    uint16_t    out_shndx;
+    uint8_t     type; /* STT_FUNC, STT_OBJECT, STT_NOTYPE, etc. */
 } gsym_t;
 
 typedef struct {
@@ -84,7 +135,8 @@ static int symtab_lookup(const symtab_t *st, const char *name,
     return -1;
 }
 
-static int symtab_add(symtab_t *st, const char *name, uint64_t addr) {
+static int symtab_add(symtab_t *st, const char *name, uint64_t addr,
+                      uint64_t size, uint16_t out_shndx, uint8_t type) {
     if (st->len == st->cap) {
         size_t new_cap = (st->cap == 0) ? 64 : st->cap * 2;
         if (new_cap < st->cap) {
@@ -100,8 +152,11 @@ static int symtab_add(symtab_t *st, const char *name, uint64_t addr) {
         st->cap   = new_cap;
     }
 
-    st->items[st->len].name = name;
-    st->items[st->len].addr = addr;
+    st->items[st->len].name      = name;
+    st->items[st->len].addr      = addr;
+    st->items[st->len].size      = size;
+    st->items[st->len].out_shndx = out_shndx;
+    st->items[st->len].type      = type;
     st->len++;
     return 0;
 }
@@ -215,6 +270,14 @@ static uint64_t sym_section_va(const obj_t *o, uint16_t shndx) {
     return 0;
 }
 
+static uint16_t sym_out_shndx(const obj_t *o, uint16_t shndx) {
+    if (shndx == o->text_idx)   return OUT_SHN_TEXT;
+    if (shndx == o->rodata_idx) return OUT_SHN_RODATA;
+    if (shndx == o->data_idx)   return OUT_SHN_DATA;
+    if (shndx == o->bss_idx)    return OUT_SHN_BSS;
+    return OUT_SHN_NULL;
+}
+
 static int collect_globals(const obj_t *o, symtab_t *st) {
     for (size_t i = 0; i < o->nsyms; i++) {
         const Elf64_Sym *sym = &o->syms[i];
@@ -228,8 +291,12 @@ static int collect_globals(const obj_t *o, symtab_t *st) {
             return -1;
         }
 
-        uint64_t sec_va = sym_section_va(o, sym->st_shndx);
-        if (symtab_add(st, name, sec_va + sym->st_value) != 0) {
+        uint64_t sec_va    = sym_section_va(o, sym->st_shndx);
+        uint16_t out_shndx = sym_out_shndx(o, sym->st_shndx);
+        uint8_t  type      = ELF64_ST_TYPE(sym->st_info);
+
+        if (symtab_add(st, name, sec_va + sym->st_value, sym->st_size,
+                       out_shndx, type) != 0) {
             return -1;
         }
     }
@@ -341,7 +408,8 @@ int main(int argc, char *argv[]) {
     }
 
     /* Segment 0 (PF_R | PF_X): headers + .text + .rodata */
-    uint64_t rx_cursor = TEXT_OFF;
+    uint64_t rx_cursor  = TEXT_OFF;
+    uint64_t text_off0  = rx_cursor;
     for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].text_idx >= 0) {
             rx_cursor = align_up(rx_cursor, 16);
@@ -350,6 +418,9 @@ int main(int argc, char *argv[]) {
             rx_cursor += objs[i].shdrs[objs[i].text_idx].sh_size;
         }
     }
+    uint64_t text_sz = rx_cursor - text_off0;
+
+    uint64_t rodata_off0 = rx_cursor;
     for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].rodata_idx >= 0) {
             rx_cursor = align_up(rx_cursor, 16);
@@ -358,6 +429,7 @@ int main(int argc, char *argv[]) {
             rx_cursor += objs[i].shdrs[objs[i].rodata_idx].sh_size;
         }
     }
+    uint64_t rodata_sz = rx_cursor - rodata_off0;
     uint64_t rx_filesz = rx_cursor;
 
     /* Segment 1 (PF_R | PF_W): page-aligned .data (file-backed) + .bss (zeroed) */
@@ -365,6 +437,7 @@ int main(int argc, char *argv[]) {
     uint64_t rw_va     = BASE_ADDR + rw_off;
     uint64_t rw_cursor = rw_off;
 
+    uint64_t data_off0 = rw_cursor;
     for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].data_idx >= 0) {
             rw_cursor = align_up(rw_cursor, 16);
@@ -373,9 +446,11 @@ int main(int argc, char *argv[]) {
             rw_cursor += objs[i].shdrs[objs[i].data_idx].sh_size;
         }
     }
-    uint64_t rw_filesz = rw_cursor - rw_off;
-    uint64_t total_file_size = rw_cursor;
+    uint64_t data_sz         = rw_cursor - data_off0;
+    uint64_t rw_filesz       = rw_cursor - rw_off;
+    uint64_t total_load_size = rw_cursor;
 
+    uint64_t bss_off0   = rw_cursor;
     uint64_t bss_cursor = rw_cursor;
     for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].bss_idx >= 0) {
@@ -384,6 +459,7 @@ int main(int argc, char *argv[]) {
             bss_cursor += objs[i].shdrs[objs[i].bss_idx].sh_size;
         }
     }
+    uint64_t bss_sz   = bss_cursor - bss_off0;
     uint64_t rw_memsz = bss_cursor - rw_off;
 
     /* Collect global symbols & resolve _start */
@@ -406,15 +482,94 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Allocate file-backed output image and copy .text, .rodata, .data */
-    uint8_t *out = calloc(1, (size_t)total_file_size);
-    if (!out) {
+    /* Build .symtab, .strtab, and .shstrtab (non-alloc metadata sections) */
+    buf_t symtab_buf   = { 0 };
+    buf_t strtab_buf   = { 0 };
+    buf_t shstrtab_buf = { 0 };
+
+    Elf64_Sym null_sym;
+    memset(&null_sym, 0, sizeof(null_sym));
+    if (buf_append(&symtab_buf, &null_sym, sizeof(null_sym)) != 0 ||
+        buf_add_str(&strtab_buf, "", NULL) != 0) {
+        buf_free(&symtab_buf);
+        buf_free(&strtab_buf);
+        buf_free(&shstrtab_buf);
         symtab_free(&gsyms);
         free_objs(objs, n_objs);
         free(in_paths);
         return 1;
     }
 
+    for (size_t i = 0; i < gsyms.len; i++) {
+        uint32_t name_off = 0;
+        if (buf_add_str(&strtab_buf, gsyms.items[i].name, &name_off) != 0) {
+            buf_free(&symtab_buf);
+            buf_free(&strtab_buf);
+            buf_free(&shstrtab_buf);
+            symtab_free(&gsyms);
+            free_objs(objs, n_objs);
+            free(in_paths);
+            return 1;
+        }
+
+        Elf64_Sym s;
+        memset(&s, 0, sizeof(s));
+        s.st_name  = name_off;
+        s.st_info  = ELF64_ST_INFO(STB_GLOBAL, gsyms.items[i].type);
+        s.st_other = STV_DEFAULT;
+        s.st_shndx = gsyms.items[i].out_shndx;
+        s.st_value = gsyms.items[i].addr;
+        s.st_size  = gsyms.items[i].size;
+
+        if (buf_append(&symtab_buf, &s, sizeof(s)) != 0) {
+            buf_free(&symtab_buf);
+            buf_free(&strtab_buf);
+            buf_free(&shstrtab_buf);
+            symtab_free(&gsyms);
+            free_objs(objs, n_objs);
+            free(in_paths);
+            return 1;
+        }
+    }
+
+    uint32_t shname_text = 0, shname_rodata = 0, shname_data = 0, shname_bss = 0;
+    uint32_t shname_symtab = 0, shname_strtab = 0, shname_shstrtab = 0;
+    if (buf_add_str(&shstrtab_buf, "", NULL) != 0 ||
+        buf_add_str(&shstrtab_buf, ".text", &shname_text) != 0 ||
+        buf_add_str(&shstrtab_buf, ".rodata", &shname_rodata) != 0 ||
+        buf_add_str(&shstrtab_buf, ".data", &shname_data) != 0 ||
+        buf_add_str(&shstrtab_buf, ".bss", &shname_bss) != 0 ||
+        buf_add_str(&shstrtab_buf, ".symtab", &shname_symtab) != 0 ||
+        buf_add_str(&shstrtab_buf, ".strtab", &shname_strtab) != 0 ||
+        buf_add_str(&shstrtab_buf, ".shstrtab", &shname_shstrtab) != 0) {
+        buf_free(&symtab_buf);
+        buf_free(&strtab_buf);
+        buf_free(&shstrtab_buf);
+        symtab_free(&gsyms);
+        free_objs(objs, n_objs);
+        free(in_paths);
+        return 1;
+    }
+
+    /* Lay out metadata sections & section header table after loadable data */
+    uint64_t symtab_off   = align_up(total_load_size, 8);
+    uint64_t strtab_off   = symtab_off + symtab_buf.len;
+    uint64_t shstrtab_off = strtab_off + strtab_buf.len;
+    uint64_t shdrs_off    = align_up(shstrtab_off + shstrtab_buf.len, 8);
+    uint64_t total_file_size = shdrs_off + (OUT_SHN_COUNT * sizeof(Elf64_Shdr));
+
+    uint8_t *out = calloc(1, (size_t)total_file_size);
+    if (!out) {
+        buf_free(&symtab_buf);
+        buf_free(&strtab_buf);
+        buf_free(&shstrtab_buf);
+        symtab_free(&gsyms);
+        free_objs(objs, n_objs);
+        free(in_paths);
+        return 1;
+    }
+
+    /* Copy .text, .rodata, .data into loadable segments */
     for (size_t i = 0; i < n_objs; i++) {
         if (objs[i].text_idx >= 0) {
             const Elf64_Shdr *sh = &objs[i].shdrs[objs[i].text_idx];
@@ -442,12 +597,79 @@ int main(int argc, char *argv[]) {
                                objs[i].data_va, objs[i].data_off,
                                out, &gsyms) != 0) {
             free(out);
+            buf_free(&symtab_buf);
+            buf_free(&strtab_buf);
+            buf_free(&shstrtab_buf);
             symtab_free(&gsyms);
             free_objs(objs, n_objs);
             free(in_paths);
             return 1;
         }
     }
+
+    /* Copy .symtab, .strtab, .shstrtab */
+    memcpy(out + symtab_off,   symtab_buf.data,   symtab_buf.len);
+    memcpy(out + strtab_off,   strtab_buf.data,   strtab_buf.len);
+    memcpy(out + shstrtab_off, shstrtab_buf.data, shstrtab_buf.len);
+
+    /* Populate section header table */
+    Elf64_Shdr sh[OUT_SHN_COUNT];
+    memset(sh, 0, sizeof(sh));
+
+    sh[OUT_SHN_TEXT].sh_name      = shname_text;
+    sh[OUT_SHN_TEXT].sh_type      = SHT_PROGBITS;
+    sh[OUT_SHN_TEXT].sh_flags     = SHF_ALLOC | SHF_EXECINSTR;
+    sh[OUT_SHN_TEXT].sh_addr      = BASE_ADDR + text_off0;
+    sh[OUT_SHN_TEXT].sh_offset    = text_off0;
+    sh[OUT_SHN_TEXT].sh_size      = text_sz;
+    sh[OUT_SHN_TEXT].sh_addralign = 16;
+
+    sh[OUT_SHN_RODATA].sh_name      = shname_rodata;
+    sh[OUT_SHN_RODATA].sh_type      = SHT_PROGBITS;
+    sh[OUT_SHN_RODATA].sh_flags     = SHF_ALLOC;
+    sh[OUT_SHN_RODATA].sh_addr      = BASE_ADDR + rodata_off0;
+    sh[OUT_SHN_RODATA].sh_offset    = rodata_off0;
+    sh[OUT_SHN_RODATA].sh_size      = rodata_sz;
+    sh[OUT_SHN_RODATA].sh_addralign = 16;
+
+    sh[OUT_SHN_DATA].sh_name      = shname_data;
+    sh[OUT_SHN_DATA].sh_type      = SHT_PROGBITS;
+    sh[OUT_SHN_DATA].sh_flags     = SHF_ALLOC | SHF_WRITE;
+    sh[OUT_SHN_DATA].sh_addr      = BASE_ADDR + data_off0;
+    sh[OUT_SHN_DATA].sh_offset    = data_off0;
+    sh[OUT_SHN_DATA].sh_size      = data_sz;
+    sh[OUT_SHN_DATA].sh_addralign = 16;
+
+    sh[OUT_SHN_BSS].sh_name      = shname_bss;
+    sh[OUT_SHN_BSS].sh_type      = SHT_NOBITS;
+    sh[OUT_SHN_BSS].sh_flags     = SHF_ALLOC | SHF_WRITE;
+    sh[OUT_SHN_BSS].sh_addr      = BASE_ADDR + bss_off0;
+    sh[OUT_SHN_BSS].sh_offset    = bss_off0;
+    sh[OUT_SHN_BSS].sh_size      = bss_sz;
+    sh[OUT_SHN_BSS].sh_addralign = 16;
+
+    sh[OUT_SHN_SYMTAB].sh_name      = shname_symtab;
+    sh[OUT_SHN_SYMTAB].sh_type      = SHT_SYMTAB;
+    sh[OUT_SHN_SYMTAB].sh_offset    = symtab_off;
+    sh[OUT_SHN_SYMTAB].sh_size      = symtab_buf.len;
+    sh[OUT_SHN_SYMTAB].sh_link      = OUT_SHN_STRTAB;
+    sh[OUT_SHN_SYMTAB].sh_info      = 1; /* first non-local (global) symbol */
+    sh[OUT_SHN_SYMTAB].sh_addralign = 8;
+    sh[OUT_SHN_SYMTAB].sh_entsize   = sizeof(Elf64_Sym);
+
+    sh[OUT_SHN_STRTAB].sh_name      = shname_strtab;
+    sh[OUT_SHN_STRTAB].sh_type      = SHT_STRTAB;
+    sh[OUT_SHN_STRTAB].sh_offset    = strtab_off;
+    sh[OUT_SHN_STRTAB].sh_size      = strtab_buf.len;
+    sh[OUT_SHN_STRTAB].sh_addralign = 1;
+
+    sh[OUT_SHN_SHSTRTAB].sh_name      = shname_shstrtab;
+    sh[OUT_SHN_SHSTRTAB].sh_type      = SHT_STRTAB;
+    sh[OUT_SHN_SHSTRTAB].sh_offset    = shstrtab_off;
+    sh[OUT_SHN_SHSTRTAB].sh_size      = shstrtab_buf.len;
+    sh[OUT_SHN_SHSTRTAB].sh_addralign = 1;
+
+    memcpy(out + shdrs_off, sh, sizeof(sh));
 
     /* Populate ELF64 header & two PT_LOAD program headers (R+X and R+W) */
     Elf64_Ehdr eh;
@@ -461,9 +683,13 @@ int main(int argc, char *argv[]) {
     eh.e_version   = EV_CURRENT;
     eh.e_entry     = entry;
     eh.e_phoff     = sizeof(Elf64_Ehdr);
+    eh.e_shoff     = shdrs_off;
     eh.e_ehsize    = sizeof(Elf64_Ehdr);
     eh.e_phentsize = sizeof(Elf64_Phdr);
     eh.e_phnum     = 2;
+    eh.e_shentsize = sizeof(Elf64_Shdr);
+    eh.e_shnum     = OUT_SHN_COUNT;
+    eh.e_shstrndx  = OUT_SHN_SHSTRTAB;
 
     Elf64_Phdr ph[2];
     memset(ph, 0, sizeof(ph));
@@ -495,6 +721,9 @@ int main(int argc, char *argv[]) {
     if (out_fd < 0) {
         perror("open(out)");
         free(out);
+        buf_free(&symtab_buf);
+        buf_free(&strtab_buf);
+        buf_free(&shstrtab_buf);
         symtab_free(&gsyms);
         free_objs(objs, n_objs);
         free(in_paths);
@@ -504,6 +733,9 @@ int main(int argc, char *argv[]) {
         perror("write(out)");
         close(out_fd);
         free(out);
+        buf_free(&symtab_buf);
+        buf_free(&strtab_buf);
+        buf_free(&shstrtab_buf);
         symtab_free(&gsyms);
         free_objs(objs, n_objs);
         free(in_paths);
@@ -515,8 +747,11 @@ int main(int argc, char *argv[]) {
            n_objs, out_path, (size_t)total_file_size, gsyms.len,
            (unsigned long)entry);
 
-    symtab_free(&gsyms);
     free(out);
+    buf_free(&symtab_buf);
+    buf_free(&strtab_buf);
+    buf_free(&shstrtab_buf);
+    symtab_free(&gsyms);
     free_objs(objs, n_objs);
     free(in_paths);
     return 0;
